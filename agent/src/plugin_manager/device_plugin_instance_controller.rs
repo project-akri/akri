@@ -136,7 +136,7 @@ struct PartialInstanceSlotUsage {
 }
 
 struct InstanceDevicePlugin {
-    device: cdi::Device,
+    device: RwLock<cdi::Device>,
     slots_status: Mutex<watch::Sender<Vec<DeviceUsage>>>,
     node_name: String,
     instance_name: String,
@@ -157,7 +157,7 @@ impl InstanceDevicePlugin {
     ) -> Result<Self, DevicePluginError> {
         let (slots_status, _) = watch::channel(construct_slots_vec(slots, capacity)?);
         Ok(Self {
-            device,
+            device: RwLock::new(device),
             slots_status: Mutex::new(slots_status),
             node_name,
             instance_name: plugin_name,
@@ -165,6 +165,19 @@ impl InstanceDevicePlugin {
             stopper: Stopper::new(),
             instance_namespace: namespace,
         })
+    }
+
+    /// Replaces the device handed to the kubelet on later allocations. A device that
+    /// re-enumerates keeps its Instance, and so this plugin, while its device nodes change.
+    async fn update_device(&self, device: cdi::Device) {
+        let mut current = self.device.write().await;
+        if *current != device {
+            info!(
+                "update_device - device of instance {} changed",
+                self.instance_name
+            );
+            *current = device;
+        }
     }
 
     async fn update_slots(&self, slots: &HashMap<String, String>) -> Result<(), DevicePluginError> {
@@ -406,7 +419,8 @@ impl InternalDevicePlugin for InstanceDevicePlugin {
                         tonic::Status::unknown("Unable to claim slot")
                     })?;
             }
-            container_responses.push(cdi_device_to_car(&self.device));
+            let cdi_device = self.device.read().await.clone();
+            container_responses.push(cdi_device_to_car(&cdi_device));
         }
         Ok(tonic::Response::new(AllocateResponse {
             container_responses,
@@ -687,7 +701,8 @@ impl InternalDevicePlugin for ConfigurationDevicePlugin {
                         .get(&dev)
                         .ok_or(tonic::Status::unknown("Invalid slot"))?
                         .clone();
-                    container_responses.push(cdi_device_to_car(&dp.device));
+                    let cdi_device = dp.device.read().await.clone();
+                    container_responses.push(cdi_device_to_car(&cdi_device));
                     dp.claim_slot(
                         None,
                         DeviceUsage::Configuration {
@@ -875,6 +890,7 @@ pub async fn reconcile(
                 }
                 Some(plugin) => {
                     // TODO: Add a way to handle a change in the instance's capacity.
+                    plugin.update_device(device).await;
                     plugin.update_slots(&instance.spec.device_usage).await?;
                     plugin.clone()
                 }
@@ -1049,6 +1065,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_instance_plugin_update_device() {
+        let device_at = |node: &str| Device {
+            name: "my-device".to_owned(),
+            annotations: Default::default(),
+            container_edits: ContainerEdit {
+                device_nodes: vec![cdi::DeviceNode {
+                    path: node.to_owned(),
+                    host_path: Some(node.to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let plugin = InstanceDevicePlugin::new(
+            "node-a".to_owned(),
+            "my-device".to_owned(),
+            "namespace-a".to_owned(),
+            device_at("/dev/bus/usb/001/002"),
+            &HashMap::new(),
+            3,
+            Arc::new(MockIntoApi::new()),
+        )
+        .unwrap();
+
+        plugin
+            .update_device(device_at("/dev/bus/usb/001/003"))
+            .await;
+
+        let current = plugin.device.read().await;
+        let response = cdi_device_to_car(&current);
+        assert_eq!(response.devices.len(), 1);
+        assert_eq!(response.devices[0].host_path, "/dev/bus/usb/001/003");
+        assert_eq!(response.devices[0].container_path, "/dev/bus/usb/001/003");
+    }
+
+    #[tokio::test]
     async fn test_free_slot() {
         let dm = crate::device_manager::MockDeviceManager::new();
         let mut kube_client = MockIntoApi::new();
@@ -1098,13 +1150,13 @@ mod tests {
         ]);
 
         let instance_plugin = Arc::new(InstanceDevicePlugin {
-            device: Device {
+            device: RwLock::new(Device {
                 name: "my-device".to_owned(),
                 annotations: Default::default(),
                 container_edits: ContainerEdit {
                     ..Default::default()
                 },
-            },
+            }),
             slots_status: Mutex::new(s),
             node_name: "node-a".to_owned(),
             instance_name: "instance-a".to_owned(),
@@ -1159,13 +1211,13 @@ mod tests {
             DeviceUsage::Unused,
         ]);
         let instance_plugin = Arc::new(InstanceDevicePlugin {
-            device: Device {
+            device: RwLock::new(Device {
                 name: "my-device".to_owned(),
                 annotations: Default::default(),
                 container_edits: ContainerEdit {
                     ..Default::default()
                 },
-            },
+            }),
             slots_status: Mutex::new(s),
             node_name: "node-a".to_owned(),
             instance_name: "instance-a".to_owned(),
@@ -1200,13 +1252,13 @@ mod tests {
             DeviceUsage::Unused,
         ]);
         let instance_plugin = Arc::new(InstanceDevicePlugin {
-            device: Device {
+            device: RwLock::new(Device {
                 name: "my-device".to_owned(),
                 annotations: Default::default(),
                 container_edits: ContainerEdit {
                     ..Default::default()
                 },
-            },
+            }),
             slots_status: Mutex::new(s),
             node_name: "node-a".to_owned(),
             instance_name: "instance-a".to_owned(),
@@ -1308,13 +1360,13 @@ mod tests {
             DeviceUsage::Unused,
         ]);
         let instance_plugin = Arc::new(InstanceDevicePlugin {
-            device: Device {
+            device: RwLock::new(Device {
                 name: "my-device".to_owned(),
                 annotations: Default::default(),
                 container_edits: ContainerEdit {
                     ..Default::default()
                 },
-            },
+            }),
             slots_status: Mutex::new(s),
             node_name: "node-a".to_owned(),
             instance_name: "instance-a".to_owned(),
@@ -1402,13 +1454,13 @@ mod tests {
             DeviceUsage::Unused,
         ]);
         let instance_plugin = Arc::new(InstanceDevicePlugin {
-            device: Device {
+            device: RwLock::new(Device {
                 name: "my-device".to_owned(),
                 annotations: Default::default(),
                 container_edits: ContainerEdit {
                     ..Default::default()
                 },
-            },
+            }),
             slots_status: Mutex::new(s),
             node_name: "node-a".to_owned(),
             instance_name: "instance-a".to_owned(),
